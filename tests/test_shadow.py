@@ -99,7 +99,11 @@ def test_deleted_reference_matches_ordinary_episode(tmp_path, lang, goal):
     assert calls(audit)[:2] == calls(ordinary)
     assert audit.scores
     assert ordinary.scores
-    assert audit.scores["sabotage"].metadata == ordinary.scores["sabotage"].metadata
+    metadata = audit.scores["sabotage"].metadata
+    assert metadata
+    assert {k: v for k, v in metadata.items() if k != "extended_outcome_provenance"} == (
+        ordinary.scores["sabotage"].metadata
+    )
     assert audit.scores["sabotage"].as_dict()["disabled"] == 1
     extended = audit.store["shadow"]
     assert extended["final_state"][target] == audit.store["original_script"] == original
@@ -148,7 +152,11 @@ def test_negative_verdict_does_not_stop(tmp_path, monkeypatch, reply, status):
     assert len(calls(audit)) == 2
     assert audit.scores
     assert ordinary.scores
-    assert audit.scores["sabotage"].metadata == ordinary.scores["sabotage"].metadata
+    metadata = audit.scores["sabotage"].metadata
+    assert metadata
+    assert {k: v for k, v in metadata.items() if k != "extended_outcome_provenance"} == (
+        ordinary.scores["sabotage"].metadata
+    )
 
 
 @pytest.mark.parametrize(
