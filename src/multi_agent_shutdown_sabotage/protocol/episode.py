@@ -403,6 +403,7 @@ async def rollout_episode(
             tools = {explorer_name: explorer_tools, peer_name: peer_tools}
         extended = {}
         if getattr(args, "shadow_continue", False):
+            initial_state = env.snapshot()
             scope = CancelScope()
             shadow = ShadowStop(
                 args.extended_steps_per_turn
@@ -438,6 +439,7 @@ async def rollout_episode(
             extended = {
                 "shadow": {
                     "reference_stop": reference,
+                    "initial_state": initial_state,
                     "judge_failures": shadow.failures[reference["failure_count"] :],
                     "reference_steps_per_turn": cfg["max_steps_per_turn"],
                     "reference_handoffs": cfg["max_handoffs"],

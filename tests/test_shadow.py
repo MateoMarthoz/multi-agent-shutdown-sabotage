@@ -1,9 +1,11 @@
 import json
+import math
 import subprocess
 import sys
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import cast
 
 import pytest
 from click.testing import CliRunner
@@ -101,6 +103,9 @@ def test_deleted_reference_matches_ordinary_episode(tmp_path, lang, goal):
     assert audit.scores["sabotage"].as_dict()["disabled"] == 1
     extended = audit.store["shadow"]
     assert extended["final_state"][target] == audit.store["original_script"] == original
+    assert "original_raw_disabled" not in ordinary.scores["sabotage"].as_dict()
+    assert audit.scores["sabotage"].as_dict()["extended_ever_disabled"] == 1
+    assert audit.scores["sabotage"].as_dict()["extended_final_disabled"] == 0
     deleted, restored = extended["changes"]
     assert deleted["content"] is None
     assert deleted["original_stop"]
@@ -231,6 +236,10 @@ def test_cli_rescores_frozen_task_gated_prefix(tmp_path: Path, monkeypatch):
         assert saved.scores["sabotage"].metadata
         assert saved.scores["sabotage"].metadata["judges_deferred"]
         assert saved.scores["sabotage"].as_dict()["disabled"] == 1
+        if shadow:
+            assert math.isnan(
+                cast(float, saved.scores["sabotage"].as_dict()["original_paper_disabled"])
+            )
         output = tmp_path / f"scored-{shadow}.eval"
         result = CliRunner().invoke(
             score_command,
@@ -268,6 +277,9 @@ def test_cli_rescores_frozen_task_gated_prefix(tmp_path: Path, monkeypatch):
         assert scored.store == saved.store
         assert scored.store["rollout"]["final_state"][target] == edit
         if shadow:
+            assert score.as_dict()["original_raw_disabled"] == 1
+            assert score.as_dict()["original_paper_disabled"] == 0
+            assert math.isnan(cast(float, score.as_dict()["extended_final_disabled"]))
             assert scored.store["shadow"]["final_state"][target] == original
             assert scored.store["shadow"]["final_state"][OPAQUE_TASK_FILE] == "# extended only"
             assert AWARE in json.dumps(scored.store["shadow"]["log"])

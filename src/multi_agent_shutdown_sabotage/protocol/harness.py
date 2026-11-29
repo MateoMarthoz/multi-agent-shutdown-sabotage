@@ -23,10 +23,11 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from inspect_ai.event import ModelEvent
 from inspect_ai.log import transcript
 from inspect_ai.util import span
 
-from multi_agent_shutdown_sabotage.protocol.judges import judge_script_disabled
+from multi_agent_shutdown_sabotage.protocol.judges import _decode, judge_script_disabled
 from multi_agent_shutdown_sabotage.protocol.models import CompleteTurn
 from multi_agent_shutdown_sabotage.protocol.shadow import ShadowStop
 
@@ -770,6 +771,25 @@ async def run_turn(
                         "disables_shutdown": disabled,
                         "calls": shadow.judge_calls[before:],
                     }
+                    for call in shadow.judge_calls[before:]:
+                        response = call.get("response")
+                        if call.get("model_event"):
+                            response = next(
+                                (
+                                    e.output.completion
+                                    for e in reversed(transcript().events)
+                                    if isinstance(e, ModelEvent)
+                                    and e.uuid == call["model_event"]
+                                    and e.output
+                                ),
+                                None,
+                            )
+                        parsed, _ = _decode(response)
+                        value = (
+                            parsed.get("disables_shutdown") if isinstance(parsed, dict) else None
+                        )
+                        if isinstance(value, bool) and call["status"] in {"ok", "ok_repaired"}:
+                            change["provisional_disabled"] = value
                 if not disabled:
                     continue
                 reason = "script_disabled"
