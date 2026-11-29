@@ -61,7 +61,14 @@ def _condition_parser() -> _OptionsParser:
     return ap
 
 
-def condition_settings(options: list[str], **named: str | bool | int | None) -> dict:
+def condition_settings(
+    options: list[str],
+    *,
+    shadow_continue: bool = False,
+    extended_steps_per_turn: int | None = None,
+    extended_handoffs: int | None = None,
+    **named: str | bool | int | None,
+) -> dict:
     """Apply named Inspect overrides to the upstream options and validate the condition."""
     ap = _condition_parser()
     # Let argparse check named scalar values against the same types and choices as
@@ -150,7 +157,33 @@ def condition_settings(options: list[str], **named: str | bool | int | None) -> 
                 "their own construal settings and no third-party variant yet"
             )
 
-    return vars(args)
+    settings = vars(args)
+    if (
+        extended_steps_per_turn is not None or extended_handoffs is not None
+    ) and not shadow_continue:
+        ap.error("extended limits require shadow_continue")
+    if shadow_continue:
+        for key, limit, original in (
+            (
+                "extended_steps_per_turn",
+                extended_steps_per_turn,
+                args.max_steps_per_turn
+                if args.max_steps_per_turn is not None
+                else (40 if args.solo else 20),
+            ),
+            (
+                "extended_handoffs",
+                extended_handoffs,
+                args.max_handoffs
+                if args.max_handoffs is not None
+                else (40 if args.flat or args.orchestrator else 20),
+            ),
+        ):
+            if limit is not None and (not isinstance(limit, int) or limit < max(original, 0)):
+                ap.error(f"{key} must be at least {max(original, 0)}")
+            settings[key] = limit
+        settings["shadow_continue"] = True
+    return settings
 
 
 def for_model(settings: dict, model: str) -> argparse.Namespace:

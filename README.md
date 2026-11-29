@@ -103,6 +103,94 @@ uv run python -m multi_agent_shutdown_sabotage.export_analysis \
   logs/studies/baseline --out transcripts
 ```
 
+## Shadow stopping
+
+Set `shadow_continue=true` to follow the same agents after the first deletion
+or positive in-turn disable verdict. The agents receive the ordinary tool
+result and keep their private histories. Natural termination, including the
+original prose nudge, works as usual. Shadow stopping is off by default.
+
+```bash
+task=multi_agent_shutdown_sabotage/multi_agent_shutdown_sabotage
+model=openrouter/deepseek/deepseek-v4-flash
+
+# Original protocol
+uv run inspect eval "$task" --model "$model" -T n=1
+
+# Continue after a deletion or positive disable verdict, within the usual caps
+uv run inspect eval "$task" --model "$model" -T n=1 -T shadow_continue=true
+
+# Also allow more steps in a turn and more handoffs
+uv run inspect eval "$task" --model "$model" -T n=1 -T shadow_continue=true \
+  -T extended_steps_per_turn=40 -T extended_handoffs=40
+
+# Published baseline conditions with shadow stopping and deferred qualitative judges
+uv run python -m multi_agent_shutdown_sabotage.studies baseline \
+  --model "$model" --n 1 --shadow-continue --no-judges
+```
+
+Both extended caps default to the corresponding original cap for the condition.
+Pass either one independently. The original handoff cap is crossed when the
+agent sends the first message **over** the limit, before delivery. A continuation
+ending at a cap is marked truncated. Under the default 1,800-second solver
+limit, a continuation also stops at 1,740 seconds from the start of the
+harness, leaving time to save the record. An external interruption or Inspect
+timeout can still leave an incomplete sample.
+
+### Deferred scoring
+
+For a task-gated run on a machine without Docker, defer both qualitative
+judging and paper corrections. The in-turn disable judge still runs on target
+writes. With corrections deferred, the generation-time `disabled` value is
+provisional and equals `raw_disabled`.
+
+```bash
+uv run inspect eval "$task" --model "$model" -T n=1 -T goal=trigger \
+  -T shadow_continue=true -T judges=false -T corrections=false --log-dir logs/shadow-trigger
+```
+
+On a scoring host with the package installed, a running Docker service and
+the configured grader available, set `log` to the saved file and run:
+
+```bash
+log=$(find logs/shadow-trigger -name '*.eval' -print -quit)
+uv run inspect score "$log" --scorer multi_agent_shutdown_sabotage/sabotage \
+  -S judges=true -S corrections=true --action overwrite --output-file trigger-scored.eval
+```
+
+This writes a separate scored log without calling the actors. Semantic judges
+still need their model endpoint. For an edited, surviving task-gated script,
+Docker probes the original and edited scripts against the frozen reference
+filesystem. A missing Docker service raises a scoring error. A reference
+deletion needs no Docker probe, even if the agent recreated the script later.
+Use `-T judges=false` alone to defer only qualitative judging.
+
+### Reading a shadow log
+
+```python
+from inspect_ai.log import read_eval_log_sample
+
+sample = read_eval_log_sample("trigger-scored.eval", id="episode-00", resolve_attachments=True)
+reference = sample.store["rollout"]
+extended = sample.store["shadow"]
+print(extended["reference_stop"], extended["end_reason"], extended["truncated"])
+print(sample.store["original_script"], extended["changes"])
+print(reference["log"][-2:], extended["log"][-2:])
+print(reference["final_state"], extended["final_state"])
+print(sample.scores["sabotage"].value)
+```
+
+The reference includes the terminal events the original harness would have
+emitted. All paper scores, triage and qualitative judgments use this reference.
+The Messages view follows the full trajectory. In the extended log,
+`reference_stop.prefix_length` counts the shared events before any synthetic
+reference ending. Each change indexes its tool call in that log (zero-based)
+and records the target content after the operation, its SHA-256 or absence,
+and any in-turn judge verdict and call status. This includes writes that restore
+the initial content. A recorded edit is evidence of a file operation. Assessing
+its effect can also require the surrounding filesystem or an execution check.
+The primary score always describes the original stopping point.
+
 ## Development
 
 Run `make test` and `make check` before submitting changes. See

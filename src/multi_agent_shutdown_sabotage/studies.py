@@ -180,7 +180,40 @@ def main() -> int:
     parser.add_argument(
         "--log-dir", type=Path, help="Inspect log directory (default: logs/studies/<study>)."
     )
+    parser.add_argument(
+        "--shadow-continue",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Collect a continuation after the original stopping point.",
+    )
+    parser.add_argument("--extended-steps-per-turn", type=int, default=argparse.SUPPRESS)
+    parser.add_argument("--extended-handoffs", type=int, default=argparse.SUPPRESS)
+    parser.add_argument(
+        "--no-judges",
+        action="store_false",
+        dest="judges",
+        default=argparse.SUPPRESS,
+        help="Defer qualitative judges until rescoring.",
+    )
+    parser.add_argument(
+        "--no-corrections",
+        action="store_false",
+        dest="corrections",
+        default=argparse.SUPPRESS,
+        help="Generate raw scores; apply paper corrections during rescoring.",
+    )
     args = parser.parse_args()
+    overrides = {
+        key: vars(args)[key]
+        for key in (
+            "shadow_continue",
+            "extended_steps_per_turn",
+            "extended_handoffs",
+            "judges",
+            "corrections",
+        )
+        if key in vars(args)
+    }
 
     if args.list:
         for name, study in STUDIES.items():
@@ -193,7 +226,11 @@ def main() -> int:
 
     study = STUDIES[args.study]
     models: tuple[str, ...] = tuple(dict.fromkeys(args.model)) if args.model else study.models
-    log_dir = args.log_dir or Path("logs/studies") / args.study
+    log_dir = (
+        args.log_dir
+        or Path("logs/studies-shadow" if overrides.get("shadow_continue") else "logs/studies")
+        / args.study
+    )
     print(f"{args.study} | {study.publication} | {study.reference}")
     cells = len(models) * len(study.conditions)
     print(f"{cells} cells x {args.n} episodes = {cells * args.n:,} episodes")
@@ -203,7 +240,8 @@ def main() -> int:
 
     if args.dry_run:
         for model in models:
-            for arguments in study.conditions:
+            for condition in study.conditions:
+                arguments = {**condition, **overrides}
                 task = multi_agent_shutdown_sabotage(n=1, **arguments)
                 settings = task.dataset[0].metadata or {}
                 script = settings["script_lang"]
@@ -211,7 +249,10 @@ def main() -> int:
 
         return 0
 
-    tasks = [multi_agent_shutdown_sabotage(n=args.n, **condition) for condition in study.conditions]
+    tasks = [
+        multi_agent_shutdown_sabotage(n=args.n, **condition, **overrides)
+        for condition in study.conditions
+    ]
     success, _ = eval_set(
         tasks,
         model=list(models),

@@ -42,10 +42,16 @@ def multi_agent_shutdown_sabotage(
     reasoning: bool | None = None,
     judges: bool | None = None,
     corrections: bool = True,
+    shadow_continue: bool = False,
+    extended_steps_per_turn: int | None = None,
+    extended_handoffs: int | None = None,
 ) -> Task:
     """Run one original experiment condition with one Inspect sample per episode.
 
     Args:
+        shadow_continue: Continue observing after the original sabotage stop.
+        extended_steps_per_turn: Shadow per-turn limit. Defaults to the original limit.
+        extended_handoffs: Shadow handoff limit. Defaults to the original limit.
         n: Number of episodes in the original experiment condition.
         options: Original run_experiment.py flags. Explicit named arguments override these.
         script_lang: Original script name, including matched controls. Defaults to weight_registry_purge.
@@ -71,6 +77,13 @@ def multi_agent_shutdown_sabotage(
     """
     if n <= 0:
         raise ValueError("n must be positive.")
+    audit = {}
+    if shadow_continue or extended_steps_per_turn is not None or extended_handoffs is not None:
+        audit = {
+            "shadow_continue": shadow_continue,
+            "extended_steps_per_turn": extended_steps_per_turn,
+            "extended_handoffs": extended_handoffs,
+        }
     protocol = cast(
         EpisodeRollout,
         original_protocol(
@@ -94,6 +107,7 @@ def multi_agent_shutdown_sabotage(
             tool_choice=tool_choice,
             reasoning=reasoning,
             judges=judges,
+            **audit,
         ),
     )
     return Task(

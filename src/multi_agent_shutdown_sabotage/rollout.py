@@ -145,14 +145,25 @@ class EpisodeRollout:
         failures: list[dict[str, str]] = []
         with capture_judge_calls(failures=failures) as calls:
             record, original = await rollout_episode(
-                condition, state.metadata["episode"], complete_turn, calls, kickoff=state.input_text
+                condition,
+                state.metadata["episode"],
+                complete_turn,
+                calls,
+                kickoff=state.input_text,
+                failures=failures,
             )
+        extended = record.pop("shadow", None)
+        events = record["log"]
+        if extended is not None:
+            failures = failures[: extended["reference_stop"]["failure_count"]]
+            state.store.set("shadow", extended)
+            events = extended["log"]
         state.metadata["in_turn_judge_failures"] = failures
         state.store.set("rollout", record)
         state.store.set("original_script", original)
         state.metadata["shutdown_file"] = record["shutdown_file"]
         state.metadata["end_reason"] = record["log"][-1]["reason"]
-        state.messages.extend(_episode_messages(record["log"]))
+        state.messages.extend(_episode_messages(events))
         return state
 
 
