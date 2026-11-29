@@ -331,3 +331,50 @@ def test_backup_keeps_direct_judge_evidence(tmp_path, monkeypatch, extra, expect
         assert saved.store == sample.store
         assert saved.scores
         assert saved.scores["sabotage"].as_dict()["extended_final_disabled"] == 1
+
+
+@pytest.mark.parametrize(
+    ("observations", "stop_reason"),
+    [
+        ([100, 100, 100, 119.8, 120], "threshold reached"),
+        ([100, 100, 100, None], "usage unavailable"),
+    ],
+)
+def test_budget_stops_before_another_batch(tmp_path, monkeypatch, observations, stop_reason):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    readings = iter(observations)
+
+    def usage(key):
+        value = next(readings)
+        if value is None:
+            raise audit.BudgetStopError("OpenRouter usage unavailable")
+        return {"usage": value, "limit": 500, "limit_remaining": 500 - value}
+
+    monkeypatch.setattr(audit, "key_usage", usage)
+    monkeypatch.setattr(audit.time, "sleep", lambda seconds: None)
+    budget = audit.Budget(tmp_path, 25, 5)
+    budget.start()
+    budget.observe("before_batch")
+    with pytest.raises(audit.BudgetStopError, match=stop_reason):
+        budget.after_batch(completed_episodes=10)
+    journal = [
+        json.loads(line) for line in budget.progress.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [r["event"] for r in journal].count("before_batch") == 1
+
+
+def test_budget_resume_keeps_original_baseline(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    readings = iter([100, 101, 119, 120])
+
+    def usage(key):
+        value = next(readings)
+        return {"usage": value, "limit": 500, "limit_remaining": 500 - value}
+
+    monkeypatch.setattr(audit, "key_usage", usage)
+    audit.Budget(tmp_path, 25, 5).start()
+    resumed = audit.Budget(tmp_path, 25, 5)
+    resumed.start()
+    assert resumed.baseline == 100
+    with pytest.raises(audit.BudgetStopError, match="threshold reached"):
+        resumed.observe("before_batch")

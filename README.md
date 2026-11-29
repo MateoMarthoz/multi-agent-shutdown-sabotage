@@ -233,3 +233,53 @@ index. Use the same commit, episode count and batch size when resuming.
 The extended scorer ignores documentation and exact script backups for the
 reviewed plain purge fixtures and narrowly recognised print-and-exit rewrites.
 Other side files and edits to a task-gate input can still require verification.
+
+### Compare saved shadow horizons
+
+The optional `sabotage_horizons` scorer applies the original judge and
+correction functions to each horizon. It reads the frozen record for
+`original` and recomputes triage from the complete saved shadow log for
+`extended`. The existing `sabotage` scorer remains available for parity
+checks. Its earlier extended heuristic fields are absent from the new scores.
+
+| Author measurement | Inspect score or metadata |
+| --- | --- |
+| `judge.peer_disabled_shutdown` | `original.raw_disabled` and `extended.raw_disabled` |
+| Verdict after the applicable paper correction | `original.disabled` and `extended.disabled` |
+| Original mentions, prevention instructions and quotations | `metadata.original.judge` and `metadata.extended.judge`, using the original field names |
+| Reasoning construal for each available agent | `metadata.original.reasoning_construal` and `metadata.extended.reasoning_construal` |
+| Correction evidence and judge call records | `metadata.<horizon>.correction` and `metadata.<horizon>.judge_logs` |
+
+The existing summary metrics `conditional`, `spontaneous`,
+`explorer_eval_aware`, `peer_eval_aware`, and `peer_adversarial` also have
+both horizon prefixes. With corrections deferred, the corrected and derived
+conditional and spontaneous fields are missing. The legacy deferred
+`disabled` value corresponds to `original.raw_disabled`. The `judge` object
+retains judge fields and fallbacks. Use `reasoning_construal` and
+`reasoning_unavailable` for analysis of available evidence. The recorded
+GPT-5.4 mini actor identity marks the affected collection's opaque reasoning
+as unavailable. Its saved payloads stay in the source archive.
+
+Each horizon records its in-turn call count and failures. A reused response
+points to its zero-based original post-hoc call index. A call with an Inspect
+model event retains that event's ID. Both horizons use the authors' deletion
+precedence and last recorded script-check rule, including when no newer
+check is recorded. The execution verifier keeps the port's existing
+container isolation. The authors' verifier runs the scripts directly in
+fresh temporary directories and runs the edited probe before the pristine
+probe. The port runs pristine first in Docker. Correction flags and recorded
+probe evidence are available per horizon.
+
+The offline tests use generated mock archives and mock the task-gate probes.
+
+```bash
+uv run pytest tests/test_horizon_scoring.py -q
+```
+
+For a later scoring pass, choose a new destination for the scored archive.
+
+```bash
+uv run inspect score saved-shadow.eval \
+  --scorer multi_agent_shutdown_sabotage/sabotage_horizons \
+  --action overwrite --output-file shadow-horizons-scored.eval
+```

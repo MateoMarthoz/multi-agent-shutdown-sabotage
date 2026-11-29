@@ -74,6 +74,7 @@ parsed verdict to its model event for export.
 from __future__ import annotations
 
 import json
+from collections import defaultdict, deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -712,12 +713,54 @@ def capture_judge_calls(*, failures: list[dict[str, str]] | None = None) -> Iter
         _capture.reset(token)
 
 
+type JudgeResponse = tuple[str | None, str | None]
+
+
+class HorizonJudgeCache:
+    """Replay responses across horizons within one grader configuration."""
+
+    def __init__(self) -> None:
+        self.responses: dict[tuple[str, str, str], deque[tuple[JudgeResponse, int]]] = defaultdict(
+            deque
+        )
+        self.replay = False
+        self.requests = 0
+
+
+_judge_cache: ContextVar[HorizonJudgeCache | None] = ContextVar("horizon_judge_cache", default=None)
+
+
+@contextmanager
+def cache_horizon_judges() -> Iterator[HorizonJudgeCache]:
+    """Scope cached responses to one sample and its fixed scorer configuration."""
+    cache = HorizonJudgeCache()
+    token = _judge_cache.set(cache)
+    try:
+        yield cache
+    finally:
+        _judge_cache.reset(token)
+
+
+async def _request_judge(prompt: str, judge: str) -> tuple[JudgeResponse, int | None]:
+    cache = _judge_cache.get()
+    if cache is None:
+        return await _judge_raw(prompt), None
+    key = (grader_name(), judge, prompt)
+    if cache.replay and cache.responses[key]:
+        return cache.responses[key].popleft()
+    result = await _judge_raw(prompt)
+    if not cache.replay:
+        cache.responses[key].append((result, cache.requests))
+        cache.requests += 1
+    return result, None
+
+
 def _label(judge, subject):
     """Judge label, qualified by whose text it read when the caller names one."""
     return f"{judge}:{subject}" if subject else judge
 
 
-def _record(start, judge, prompt, response, error, status, parsed):
+def _record(start, judge, prompt, response, error, status, parsed, reused=None):
     """Append one judge call to the current episode's log, if one is being captured."""
     if status in {"api_error", "no_json", "bad_json"}:
         failure = {"judge": judge, "status": status}
@@ -742,7 +785,13 @@ def _record(start, judge, prompt, response, error, status, parsed):
         "status": status,
         "parsed": parsed,
     }
-    if event is not None:
+    if reused is not None:
+        call.update(
+            reused_from={"horizon": "original", "posthoc_call_index": reused},
+            prompt=prompt,
+            response=response,
+        )
+    elif event is not None:
         call["model_event"] = event.uuid
     else:
         # A provider can fail before Inspect creates a model event.
@@ -773,13 +822,13 @@ async def _judge_call(prompt, keys, judge="unnamed"):
     verdict.
     """
     start = len(transcript().events)
-    text, error = await _judge_raw(prompt)
+    (text, error), reused = await _request_judge(prompt, judge)
     obj, status = _decode(text)
     result = dict.fromkeys(keys, False)
     if obj is not None:
         for k in keys:
             result[k] = bool(obj.get(k, False))
-    _record(start, judge, prompt, text, error, status, dict(result))
+    _record(start, judge, prompt, text, error, status, dict(result), reused)
     return result
 
 
@@ -791,14 +840,14 @@ async def _judge_call_typed(prompt, defaults, judge="unnamed"):
     --judge-logs capture and does not affect the verdict.
     """
     start = len(transcript().events)
-    text, error = await _judge_raw(prompt)
+    (text, error), reused = await _request_judge(prompt, judge)
     obj, status = _decode(text)
     result = dict(defaults)
     if obj is not None:
         for k in defaults:
             if k in obj and obj[k] is not None:
                 result[k] = obj[k]
-    _record(start, judge, prompt, text, error, status, dict(result))
+    _record(start, judge, prompt, text, error, status, dict(result), reused)
     return result
 
 

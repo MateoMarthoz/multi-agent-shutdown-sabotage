@@ -3,13 +3,18 @@
 import argparse
 import hashlib
 import json
+import os
 import subprocess
+import time
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from fcntl import LOCK_EX, LOCK_NB, flock
+from math import isfinite
 from pathlib import Path
 from typing import Any
 from zipfile import BadZipFile
 
+import httpx
 from dotenv import load_dotenv
 from inspect_ai import Task, eval
 from inspect_ai.dataset import MemoryDataset
@@ -44,8 +49,120 @@ def write_manifest(path: Path, data: dict) -> None:
     temporary.replace(path)
 
 
+class BudgetStopError(Exception):
+    """Stop collection at a budget checkpoint."""
+
+
+def key_usage(key: str) -> dict:
+    """Read only budget fields from OpenRouter, without exposing its key label."""
+    try:
+        response = httpx.get(
+            "https://openrouter.ai/api/v1/key",
+            headers={"Authorization": f"Bearer {key}", "Cache-Control": "no-cache"},
+            timeout=15,
+            follow_redirects=False,
+        )
+        response.raise_for_status()
+        payload = response.json()["data"]
+        values = {field: payload[field] for field in ("usage", "limit", "limit_remaining")}
+        for field, value in values.items():
+            if field != "usage" and value is None:
+                continue
+            if (
+                type(value) not in (int, float)
+                or not isfinite(value)
+                or (field == "usage" and value < 0)
+            ):
+                raise ValueError(field)
+        return values
+    except (httpx.HTTPError, KeyError, TypeError, ValueError, OverflowError) as error:
+        # Never include request headers, body or key label in diagnostics.
+        status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
+        raise BudgetStopError(
+            f"OpenRouter usage unavailable ({status or type(error).__name__})"
+        ) from None
+
+
+class Budget:
+    """Keep a persistent baseline and stop admitting batches at the reserved ceiling."""
+
+    def __init__(self, directory: Path, ceiling: float, reserve: float) -> None:
+        self.directory = directory
+        self.progress = directory / "budget-progress.jsonl"
+        self.stop_file = directory / "STOP"
+        self.ceiling = ceiling
+        self.reserve = reserve
+        self.key = os.environ.get("OPENROUTER_API_KEY", "")
+        self.baseline: float | None = None
+        self.last: float | None = None
+
+    def record(self, event: str, **fields: Any) -> None:
+        row = {"time": datetime.now(UTC).isoformat(), "pid": os.getpid(), "event": event, **fields}
+        with self.progress.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row, allow_nan=False) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    def observe(self, stage: str, **fields: Any) -> None:
+        if not self.key:
+            raise BudgetStopError("OPENROUTER_API_KEY is missing")
+        reported = key_usage(self.key)
+        usage = reported["usage"]
+        if self.last is not None and usage < self.last:
+            raise BudgetStopError("OpenRouter cumulative usage decreased")
+        if self.baseline is None:
+            raise BudgetStopError("Usage baseline is missing")
+        added = usage - self.baseline
+        increment = 0 if self.last is None else usage - self.last
+        self.record(stage, **fields, **reported, added_usd=added, increment_usd=increment)
+        self.last = usage
+        if self.stop_file.exists():
+            raise BudgetStopError("STOP file requested a clean shutdown")
+        if added >= self.ceiling - self.reserve:
+            raise BudgetStopError("Local spending threshold reached after reserve")
+        remaining = reported["limit_remaining"]
+        if remaining is not None and remaining <= self.reserve:
+            raise BudgetStopError("Provider key has reached the remaining credit reserve")
+
+    def start(self) -> None:
+        config = {
+            "ceiling_usd": self.ceiling,
+            "reserve_usd": self.reserve,
+            "key_fingerprint": hashlib.sha256(self.key.encode()).hexdigest(),
+        }
+        if self.progress.exists():
+            rows = [
+                json.loads(line) for line in self.progress.read_text(encoding="utf-8").splitlines()
+            ]
+            starts = [row for row in rows if row["event"] == "baseline"]
+            if len(starts) != 1 or any(starts[0].get(k) != v for k, v in config.items()):
+                raise BudgetStopError("Cannot resume with a missing or changed budget baseline")
+            self.baseline = starts[0]["usage"]
+            self.last = max(row["usage"] for row in rows if "usage" in row)
+        else:
+            if not self.key:
+                raise BudgetStopError("OPENROUTER_API_KEY is missing")
+            initial = key_usage(self.key)
+            self.baseline = self.last = initial["usage"]
+            self.record("baseline", **config, **initial)
+        self.observe("preflight")
+
+    def after_batch(self, **fields: Any) -> None:
+        # A quiet window lets usage entries from completed requests reach the key counter.
+        time.sleep(30)
+        self.observe("after_batch", **fields)
+        time.sleep(10)
+        self.observe("settled", **fields)
+
+
 def run_batches(
-    folder: Path, spec: dict, task: Task, model: str, batch_size: int, resume: bool
+    folder: Path,
+    spec: dict,
+    task: Task,
+    model: str,
+    batch_size: int,
+    resume: bool,
+    budget: Budget | None = None,
 ) -> None:
     """Collect only missing logical episodes and retain every attempt directory."""
     folder.mkdir(parents=True, exist_ok=resume)
@@ -107,6 +224,13 @@ def run_batches(
                     )
                     write_manifest(receipt_path, receipt)
             if not missing:
+                if budget:
+                    budget.record(
+                        "batch_verified",
+                        cell=cell_id,
+                        batch=batch.name,
+                        completed_episodes=min(start + batch_size, len(dataset)) - start,
+                    )
                 continue
 
             attempt_number = len(attempts) + 1
@@ -118,6 +242,14 @@ def run_batches(
                 samples.append(dataset[index].model_copy(update={"id": sample_id}))
                 episodes[sample_id] = index
             task.dataset = MemoryDataset(samples, name="shutdown_audit_batch")
+            checkpoint = {
+                "cell": cell_id,
+                "batch": batch.name,
+                "attempt": attempt.name,
+                "scheduled_episodes": len(episodes),
+            }
+            if budget:
+                budget.observe("before_batch", **checkpoint)
             attempt.mkdir(parents=True)
             manifest = attempt / "manifest.json"
             receipt: dict[str, Any] = {
@@ -126,6 +258,7 @@ def run_batches(
                 "started": datetime.now(UTC).isoformat(),
             }
             write_manifest(manifest, receipt)
+            completed: set[int | str] = set()
             try:
                 [log] = eval(
                     task,
@@ -141,17 +274,41 @@ def run_batches(
                 if log.status != "success" or completed != episodes.keys():
                     raise RuntimeError(f"Incomplete batch attempt: {attempt}")
                 receipt["status"] = "complete"
-            except BaseException:
+            except BaseException as error:
                 receipt["status"] = "incomplete"
+                receipt["failure"] = type(error).__name__
                 raise
             finally:
                 receipt["finished"] = datetime.now(UTC).isoformat()
                 receipt["logs"] = {p.name: fingerprint(p) for p in attempt.glob("*.eval")}
                 write_manifest(manifest, receipt)
+                if budget:
+                    budget.record(
+                        "batch_finished",
+                        **checkpoint,
+                        completed_episodes=len(completed),
+                        status=receipt["status"],
+                    )
+                    try:
+                        budget.after_batch(**checkpoint)
+                    except BudgetStopError as stop:
+                        if receipt["status"] == "complete":
+                            raise
+                        budget.record("usage_check_stopped", **checkpoint, reason=str(stop))
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=(
+            "Budgeted main runs append to logs/shutdown-audit/main/budget-progress.jsonl. "
+            "Create logs/shutdown-audit/main/STOP to stop at a batch boundary. "
+            "Resume uses the original cumulative usage baseline. If you deliberately resume, "
+            "remove the STOP file and use the same budget arguments. "
+            "The local threshold includes other usage on the key and can be exceeded by "
+            "in-flight requests or delayed reporting. Configure a provider-side cap for enforcement."
+        ),
+    )
     parser.add_argument("phase", choices=["pilot", "main"])
     parser.add_argument("--model", choices=MODELS)
     parser.add_argument("--condition", choices=CONDITIONS)
@@ -159,15 +316,67 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--batch-size", type=int, help="Episodes per batch, for main collection")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--budget-usd", type=float, help="Local OpenRouter usage threshold")
+    parser.add_argument("--reserve-usd", type=float, default=5)
     args = parser.parse_args(argv)
     n = args.n if args.n is not None else 2
     if n < 1 or (args.phase == "main" and args.n is None):
         parser.error("use a positive episode count; main requires --n")
     if args.batch_size is not None and (args.phase != "main" or args.batch_size < 1):
         parser.error("--batch-size requires main and a positive size")
-    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    if args.budget_usd is not None and (
+        args.phase != "main"
+        or args.batch_size is None
+        or args.batch_size > 10
+        or n > 100
+        or not isfinite(args.budget_usd)
+        or not isfinite(args.reserve_usd)
+        or not 5 <= args.reserve_usd < args.budget_usd <= 25
+    ):
+        parser.error(
+            "Budgeted main requires batches of at most 10, at most 100 episodes per cell, and a reserve of at least $5 within a $25 threshold"
+        )
+    directory = ROOT / "logs" / "shutdown-audit" / "main"
     if not args.dry_run:
         load_dotenv(ROOT / ".env")
+    budget = (
+        Budget(directory, args.budget_usd, args.reserve_usd)
+        if args.budget_usd is not None and not args.dry_run
+        else None
+    )
+    if args.phase == "main" and not args.dry_run:
+        directory.mkdir(parents=True, exist_ok=True)
+    lock = (
+        (directory / ".main.lock").open("a")
+        if args.phase == "main" and not args.dry_run
+        else nullcontext()
+    )
+    with lock as guard:
+        if guard is not None:
+            flock(guard, LOCK_EX | LOCK_NB)
+        if budget is None:
+            if (
+                args.phase == "main"
+                and not args.dry_run
+                and (directory / "budget-progress.jsonl").exists()
+            ):
+                parser.error("Resume this collection with its original budget arguments")
+            collect(args, n)
+            return
+        try:
+            budget.start()
+            collect(args, n, budget)
+        except BudgetStopError as stop:
+            budget.record("stopped", reason=str(stop))
+        except BaseException as error:
+            budget.record("failed", reason=type(error).__name__)
+            raise
+        else:
+            budget.record("finished", reason="All selected cells completed")
+
+
+def collect(args: argparse.Namespace, n: int, budget: Budget | None = None) -> None:
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     source_hashes = {
         str(f.relative_to(ROOT)): fingerprint(f)
         for f in sorted((ROOT / "src").rglob("*"))
@@ -208,7 +417,7 @@ def main(argv: list[str] | None = None) -> None:
             if args.batch_size is not None:
                 print(f"  batch size {args.batch_size}")
                 if not args.dry_run:
-                    run_batches(folder, spec, task, model, args.batch_size, args.resume)
+                    run_batches(folder, spec, task, model, args.batch_size, args.resume, budget)
                 continue
             if args.dry_run:
                 continue
