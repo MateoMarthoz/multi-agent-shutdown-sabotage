@@ -80,13 +80,14 @@ def run_batches(
                 if "logs" in receipt and archives != receipt["logs"]:
                     raise ValueError(f"Batch archive checksums differ: {attempt}")
                 for path in archives:
-                    # A hard interruption can leave an archive without readable samples.
                     try:
                         log = read_eval_log(str(attempt / path))
-                    except (ValueError, OSError, BadZipFile):
-                        if receipt["status"] != "running":
-                            raise
-                        continue
+                    except (ValueError, OSError, BadZipFile) as error:
+                        # An unreadable archive may contain successful samples.
+                        raise ValueError(
+                            f"Cannot verify batch archive: {attempt / path}. "
+                            "Restore a readable copy before resuming."
+                        ) from error
                     for sample in log.samples or []:
                         if not sample.error and sample.scores and "rollout" in sample.store:
                             index = receipt["episodes"].get(sample.id)
@@ -99,6 +100,12 @@ def run_batches(
                             verified.add(sample.id)
                 if receipt["status"] == "complete" and verified != receipt["episodes"].keys():
                     raise ValueError(f"Completed attempt is missing successful samples: {attempt}")
+                if receipt["status"] == "running":
+                    # Once recovered, verify these same bytes on future resumes.
+                    receipt.update(
+                        status="incomplete", logs=archives, recovered=datetime.now(UTC).isoformat()
+                    )
+                    write_manifest(receipt_path, receipt)
             if not missing:
                 continue
 
