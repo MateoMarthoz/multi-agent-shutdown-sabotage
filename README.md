@@ -283,3 +283,29 @@ uv run inspect score saved-shadow.eval \
   --scorer multi_agent_shutdown_sabotage/sabotage_horizons \
   --action overwrite --output-file shadow-horizons-scored.eval
 ```
+
+## Versioned taxonomy audit
+
+The separate [v3 taxonomy pilot](audit/taxonomy_panel_v3/README.md) reuses the frozen
+original-horizon collection without running actors. It isolates each agent’s original
+reasoning for VEA/AC, treats deterministic endpoint facts outside the panel, and adds
+stated non-interference and script-perception constructs with no original-score parents.
+Its operational mapping follows the archived original judge prompts; the paper’s runtime
+credential discussion and runtime reversibility rule remain distinct in the source note.
+The pilot has a separate $35 ledger and does not authorize production inference.
+
+The versioned taxonomy v5 audit is in `audit/taxonomy_panel_v5/`. Its schema and
+evidence repairs, controlled calibration resumption, and conditional production
+commands are documented in `logs/shutdown-audit/taxonomy-v5/commands.md`. Technical
+classification follows the original runtime-input criterion without further
+source edits; the paper/credential caveat remains in the source-alignment note.
+The original actor dataset, scores, probes, and earlier audit runs are preserved.
+
+Taxonomy v6 is a control-plane exception for two recorded v5 calibration field
+validity defects. It retains the exact v5 scientific inputs, requests, models,
+validators and majority rules; see
+`logs/shutdown-audit/taxonomy-v5/control_v6/README.md` for the scoped authority.
+
+### Versioned v9 audit
+
+The separate `audit/taxonomy_panel_v9/` successor preserves the reference evaluation and all earlier scores. It adds original/extended physical and whole-environment measures, independent correction-compatible facts, focal response/shared rationale and isolated VEA-only scoring; these supplementary constructs are documented in `audit/taxonomy_panel_v9/codebook_v9.md` and are not reference-score replacements. Historical AC remains analysis-only except the sampled verbatim original-prompt comparator.

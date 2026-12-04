@@ -15,7 +15,7 @@ from typing import Callable
 
 from inspect_scout import Reference, Result, Scanner, Transcript, llm_scanner, scanner
 
-__all__ = ["InspectEvalScanner", "DEFAULT_SCANNERS"]
+__all__ = ["Inspect Scanner", "DEFAULT_SCANNERS"]
 
 
 @dataclass

@@ -28,7 +28,7 @@ dist/
 # Eval / run output
 logs/
 
-# Agent artefacts: only the Scout scanners are tracked, never their outputs
+# Agent artefacts: keep analysis code, exclude generated state and output
 agent_artefacts/*
 !agent_artefacts/trajectory_analysis/
 agent_artefacts/trajectory_analysis/*
