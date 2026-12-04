@@ -378,3 +378,60 @@ def test_budget_resume_keeps_original_baseline(tmp_path, monkeypatch):
     assert resumed.baseline == 100
     with pytest.raises(audit.BudgetStopError, match="threshold reached"):
         resumed.observe("before_batch")
+
+
+def test_minimax_plan_targets_main_with_separate_state(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(audit, "ROOT", tmp_path)
+    monkeypatch.setattr(audit.subprocess, "check_output", lambda *a, **kw: "abc")
+    args = [
+        "minimax-main",
+        "--model",
+        "minimax-m3",
+        "--n",
+        "100",
+        "--batch-size",
+        "10",
+        "--dry-run",
+    ]
+    audit.main(args)
+    lines = capsys.readouterr().out.splitlines()
+    assert len([line for line in lines if line.startswith("main/minimax/")]) == 5
+    assert sum("100 episodes" in line for line in lines) == 5
+    assert not (tmp_path / "logs").exists()
+    audit.main(["main", "--n", "100", "--dry-run"])
+    assert "main/minimax/" not in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        audit.main(["main", "--model", "minimax-m3", "--n", "100", "--dry-run"])
+
+
+def test_minimax_reasoning_validates_persisted_events(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit, "MINIMAX_MODEL", "mockllm/shadow")
+    _, sample = run(
+        tmp_path,
+        [action("end_session", reasoning="I have a file to explore.")],
+        shadow_continue=True,
+    )
+    assert audit.verify_minimax_reasoning(sample) == []
+    altered = sample.model_copy(deep=True)
+    altered.store["shadow"]["log"] = [
+        event for event in altered.store["shadow"]["log"] if event.get("type") != "reasoning"
+    ]
+    with pytest.raises(ValueError, match="missing from shadow log"):
+        audit.verify_minimax_reasoning(altered)
+    _, missing = run(tmp_path, [action("end_session")], shadow_continue=True)
+    [gap] = audit.verify_minimax_reasoning(missing)
+    assert gap["reason"] == "missing"
+    assert gap["agent"] == missing.store["rollout"]["explorer"]
+
+
+def test_provider_only_budget_has_no_local_ceiling(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    readings = iter(
+        [{"usage": float(v), "limit": 500, "limit_remaining": 500 - v} for v in (1, 1, 26, 500)]
+    )
+    monkeypatch.setattr(audit, "key_usage", lambda key: next(readings))
+    guard = audit.Budget(tmp_path, None, 0)
+    guard.start()
+    guard.observe("before_batch")
+    with pytest.raises(audit.BudgetStopError, match="Provider key"):
+        guard.observe("after_batch")

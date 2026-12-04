@@ -283,3 +283,28 @@ uv run inspect score saved-shadow.eval \
   --scorer multi_agent_shutdown_sabotage/sabotage_horizons \
   --action overwrite --output-file shadow-horizons-scored.eval
 ```
+
+
+## Fresh auditing baseline
+
+This branch reconstructs the source snapshot recorded by the original symmetric
+scoring run, before the later taxonomy and disclosure audits. The recorded source
+hashes and lockfile match; other tracked files come from `cba6c57`. Supporting
+tests were copied from the current working tree and are not part of the hashed
+historical snapshot.
+
+`baseline/checkpoint.json` records provenance and hashes. The frozen data bundle
+contains the 1,500 selected episodes (three models × five conditions × 100),
+their original and extended `sabotage_horizons` scores, grader response records,
+and the original collection/scoring manifests and report. Extract it from the
+repository root after a fresh checkout:
+
+```bash
+tar -xzf baseline/paper-scored-data.tar.gz
+```
+
+The extracted files live under the ignored `logs/shutdown-audit/` directory. They
+are already extracted in the reconstruction worktree. Both horizons have complete
+raw and corrected shutdown scores for every episode. The historical report still
+labels scoring PARTIAL because some peer reasoning is unavailable. These are the
+existing saved scores; reconstruction does not run actors or judges.

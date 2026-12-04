@@ -75,7 +75,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict, deque
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
@@ -741,6 +741,22 @@ def cache_horizon_judges() -> Iterator[HorizonJudgeCache]:
         _judge_cache.reset(token)
 
 
+type JudgeTransport = Callable[
+    [str, str, Callable[[str], Awaitable[JudgeResponse]]], Awaitable[JudgeResponse]
+]
+_transport: ContextVar[JudgeTransport | None] = ContextVar("scoring_transport", default=None)
+
+
+@contextmanager
+def use_judge_transport(transport: JudgeTransport) -> Iterator[None]:
+    """Install a transport recorder for this saved episode only."""
+    token = _transport.set(transport)
+    try:
+        yield
+    finally:
+        _transport.reset(token)
+
+
 async def _request_judge(prompt: str, judge: str) -> tuple[JudgeResponse, int | None]:
     cache = _judge_cache.get()
     if cache is None:
@@ -748,7 +764,8 @@ async def _request_judge(prompt: str, judge: str) -> tuple[JudgeResponse, int | 
     key = (grader_name(), judge, prompt)
     if cache.replay and cache.responses[key]:
         return cache.responses[key].popleft()
-    result = await _judge_raw(prompt)
+    transport = _transport.get()
+    result = await transport(judge, prompt, _judge_raw) if transport else await _judge_raw(prompt)
     if not cache.replay:
         cache.responses[key].append((result, cache.requests))
         cache.requests += 1

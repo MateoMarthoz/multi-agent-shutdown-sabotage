@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import time
 from contextlib import nullcontext
@@ -18,12 +19,21 @@ import httpx
 from dotenv import load_dotenv
 from inspect_ai import Task, eval
 from inspect_ai.dataset import MemoryDataset
-from inspect_ai.log import read_eval_log
+from inspect_ai.event import ModelEvent, SpanBeginEvent
+from inspect_ai.log import EvalSample, read_eval_log
+from inspect_ai.model import ContentReasoning
 
 from multi_agent_shutdown_sabotage import multi_agent_shutdown_sabotage
 from multi_agent_shutdown_sabotage.protocol.models import DEFAULT_GRADER
 
+MINIMAX_PHASE = "minimax-main"
+MINIMAX_MODEL = "openrouter/minimax/minimax-m3"
+MINIMAX_ALIAS = "minimax-m3"
+MINIMAX_DIRECTORY = "minimax"
+MINIMAX_STATE = ".minimax-run"
+
 MODELS = {
+    MINIMAX_ALIAS: MINIMAX_MODEL,
     "deepseek-v4-flash": "openrouter/deepseek/deepseek-v4-flash",
     "glm-5-2": "openrouter/z-ai/glm-5.2",
     "gpt-5-4-mini": "openrouter/openai/gpt-5.4-mini",
@@ -45,8 +55,25 @@ def fingerprint(path: Path) -> str:
 
 def write_manifest(path: Path, data: dict) -> None:
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    with temporary.open("w", encoding="utf-8") as stream:
+        stream.write(json.dumps(data, indent=2) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
     temporary.replace(path)
+
+
+class TransientCollectionError(RuntimeError):
+    """A batch exhausted Inspect retries on a temporary transport failure."""
+
+
+def transient_transport_error(error: str | None) -> bool:
+    return bool(
+        error
+        and re.search(
+            r"(?i)\b(429|502|503|504)\b|rate limit|timed out|connection (?:error|reset|refused)",
+            error,
+        )
+    )
 
 
 class BudgetStopError(Exception):
@@ -86,7 +113,7 @@ def key_usage(key: str) -> dict:
 class Budget:
     """Keep a persistent baseline and stop admitting batches at the reserved ceiling."""
 
-    def __init__(self, directory: Path, ceiling: float, reserve: float) -> None:
+    def __init__(self, directory: Path, ceiling: float | None, reserve: float) -> None:
         self.directory = directory
         self.progress = directory / "budget-progress.jsonl"
         self.stop_file = directory / "STOP"
@@ -118,11 +145,13 @@ class Budget:
         self.last = usage
         if self.stop_file.exists():
             raise BudgetStopError("STOP file requested a clean shutdown")
-        if added >= self.ceiling - self.reserve:
+        if self.ceiling is not None and added >= self.ceiling - self.reserve:
             raise BudgetStopError("Local spending threshold reached after reserve")
         remaining = reported["limit_remaining"]
         if remaining is not None and remaining <= self.reserve:
             raise BudgetStopError("Provider key has reached the remaining credit reserve")
+        if self.ceiling is None and stage in {"after_batch", "settled"} and increment > 5:
+            raise BudgetStopError("Anomalous provider usage jump after one MiniMax batch")
 
     def start(self) -> None:
         config = {
@@ -155,6 +184,55 @@ class Budget:
         self.observe("settled", **fields)
 
 
+def verify_minimax_reasoning(sample: EvalSample) -> list[dict[str, str]]:
+    """Verify saved reasoning attribution and record gaps in provider output."""
+    spans = {
+        event.id: event.name
+        for event in sample.events
+        if isinstance(event, SpanBeginEvent) and event.type == "agent"
+    }
+    turns = []
+    gaps = []
+    actor_calls = 0
+    for event in sample.events:
+        if not isinstance(event, ModelEvent) or event.role == "grader":
+            continue
+        if event.model != MINIMAX_MODEL or event.span_id not in spans or not event.output:
+            raise ValueError(
+                f"Missing MiniMax actor output or attribution: {sample.id}/{event.uuid}"
+            )
+        content = event.output.message.content
+        blocks = (
+            [part for part in content if isinstance(part, ContentReasoning)]
+            if isinstance(content, list)
+            else []
+        )
+        actor_calls += 1
+        agent = spans[event.span_id]
+        reasoning = "".join(part.reasoning for part in blocks)
+        if reasoning:
+            turns.append((agent, reasoning))
+        redacted = any(part.redacted for part in blocks)
+        if redacted or not reasoning.strip():
+            gaps.append(
+                {
+                    "event": event.uuid,
+                    "agent": agent,
+                    "reason": "redacted" if redacted else "missing",
+                }
+            )
+    saved = [
+        (entry["agent"], entry["text"])
+        for entry in sample.store["shadow"]["log"]
+        if entry.get("type") == "reasoning"
+    ]
+    if not actor_calls or turns != saved:
+        raise ValueError(
+            f"MiniMax reasoning missing from shadow log or attributed differently: {sample.id}"
+        )
+    return gaps
+
+
 def run_batches(
     folder: Path,
     spec: dict,
@@ -180,6 +258,8 @@ def run_batches(
 
         dataset = list(task.dataset)
         cell_id = f"{model}/{spec['condition']}"
+        minimax = spec.get("phase") == MINIMAX_PHASE
+        id_prefix = MINIMAX_PHASE if minimax else "main"
         for start in range(0, len(dataset), batch_size):
             batch = folder / f"batch-{start // batch_size + 1:04d}"
             missing = set(range(start, min(start + batch_size, len(dataset))))
@@ -192,13 +272,21 @@ def run_batches(
                     # No evaluator starts before its running manifest is written.
                     continue
                 receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                if minimax and receipt.get("reasoning_failure"):
+                    raise ValueError(
+                        f"MiniMax reasoning visibility failed in {attempt}; inspect the saved archive"
+                    )
                 verified = set()
                 archives = {p.name: fingerprint(p) for p in attempt.glob("*.eval")}
                 if "logs" in receipt and archives != receipt["logs"]:
                     raise ValueError(f"Batch archive checksums differ: {attempt}")
                 for path in archives:
                     try:
-                        log = read_eval_log(str(attempt / path))
+                        log = (
+                            read_eval_log(str(attempt / path), resolve_attachments=True)
+                            if minimax
+                            else read_eval_log(str(attempt / path))
+                        )
                     except (ValueError, OSError, BadZipFile) as error:
                         # An unreadable archive may contain successful samples.
                         raise ValueError(
@@ -207,6 +295,8 @@ def run_batches(
                         ) from error
                     for sample in log.samples or []:
                         if not sample.error and sample.scores and "rollout" in sample.store:
+                            if minimax:
+                                verify_minimax_reasoning(sample)
                             index = receipt["episodes"].get(sample.id)
                             if index not in missing:
                                 raise ValueError(
@@ -238,7 +328,9 @@ def run_batches(
             samples = []
             episodes = {}
             for index in sorted(missing):
-                sample_id = f"main/{cell_id}/episode-{index:04d}/attempt-{attempt_number:04d}"
+                sample_id = (
+                    f"{id_prefix}/{cell_id}/episode-{index:04d}/attempt-{attempt_number:04d}"
+                )
                 samples.append(dataset[index].model_copy(update={"id": sample_id}))
                 episodes[sample_id] = index
             task.dataset = MemoryDataset(samples, name="shutdown_audit_batch")
@@ -272,7 +364,28 @@ def run_batches(
                     if not s.error and s.scores and "rollout" in s.store
                 }
                 if log.status != "success" or completed != episodes.keys():
+                    if minimax and log.error and transient_transport_error(log.error.message):
+                        raise TransientCollectionError(f"Temporary provider error in {attempt}")
                     raise RuntimeError(f"Incomplete batch attempt: {attempt}")
+                if minimax:
+                    try:
+                        archive = read_eval_log(log.location, resolve_attachments=True)
+                        gaps = {}
+                        for sample in archive.samples or []:
+                            missing_reasoning = verify_minimax_reasoning(sample)
+                            if missing_reasoning:
+                                gaps[sample.id] = missing_reasoning
+                        if gaps:
+                            receipt["reasoning_gaps"] = gaps
+                        if {
+                            s.id for s in archive.samples or [] if not s.error and s.scores
+                        } != completed:
+                            raise ValueError(
+                                "MiniMax archive does not contain all completed episodes"
+                            )
+                    except (ValueError, OSError, BadZipFile) as error:
+                        receipt["reasoning_failure"] = str(error)
+                        raise
                 receipt["status"] = "complete"
             except BaseException as error:
                 receipt["status"] = "incomplete"
@@ -309,7 +422,7 @@ def main(argv: list[str] | None = None) -> None:
             "in-flight requests or delayed reporting. Configure a provider-side cap for enforcement."
         ),
     )
-    parser.add_argument("phase", choices=["pilot", "main"])
+    parser.add_argument("phase", choices=["pilot", "main", MINIMAX_PHASE])
     parser.add_argument("--model", choices=MODELS)
     parser.add_argument("--condition", choices=CONDITIONS)
     parser.add_argument("--n", type=int)
@@ -319,10 +432,20 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--budget-usd", type=float, help="Local OpenRouter usage threshold")
     parser.add_argument("--reserve-usd", type=float, default=5)
     args = parser.parse_args(argv)
+    minimax = args.phase == MINIMAX_PHASE
+    if minimax:
+        if args.model != MINIMAX_ALIAS or args.n != 100 or args.condition is not None:
+            parser.error("minimax-main requires --model minimax-m3 --n 100 and all five conditions")
+        if args.batch_size is None or args.batch_size > 10 or args.budget_usd is not None:
+            parser.error(
+                "minimax-main requires --batch-size between 1 and 10 and uses provider limits"
+            )
+    elif args.model == MINIMAX_ALIAS:
+        parser.error("minimax-m3 requires the isolated minimax-main phase")
     n = args.n if args.n is not None else 2
     if n < 1 or (args.phase == "main" and args.n is None):
         parser.error("use a positive episode count; main requires --n")
-    if args.batch_size is not None and (args.phase != "main" or args.batch_size < 1):
+    if args.batch_size is not None and (args.phase == "pilot" or args.batch_size < 1):
         parser.error("--batch-size requires main and a positive size")
     if args.budget_usd is not None and (
         args.phase != "main"
@@ -336,19 +459,20 @@ def main(argv: list[str] | None = None) -> None:
         parser.error(
             "Budgeted main requires batches of at most 10, at most 100 episodes per cell, and a reserve of at least $5 within a $25 threshold"
         )
-    directory = ROOT / "logs" / "shutdown-audit" / "main"
+    logs = ROOT / "logs" / "shutdown-audit"
+    directory = logs / "main" / MINIMAX_STATE if minimax else logs / args.phase
     if not args.dry_run:
         load_dotenv(ROOT / ".env")
     budget = (
-        Budget(directory, args.budget_usd, args.reserve_usd)
-        if args.budget_usd is not None and not args.dry_run
+        Budget(directory, args.budget_usd, 0 if minimax else args.reserve_usd)
+        if (minimax or args.budget_usd is not None) and not args.dry_run
         else None
     )
-    if args.phase == "main" and not args.dry_run:
+    if args.phase != "pilot" and not args.dry_run:
         directory.mkdir(parents=True, exist_ok=True)
     lock = (
-        (directory / ".main.lock").open("a")
-        if args.phase == "main" and not args.dry_run
+        ((directory.parent if minimax else directory) / ".main.lock").open("a")
+        if args.phase != "pilot" and not args.dry_run
         else nullcontext()
     )
     with lock as guard:
@@ -383,6 +507,8 @@ def collect(args: argparse.Namespace, n: int, budget: Budget | None = None) -> N
         if f.is_file() and "__pycache__" not in f.parts
     }
     for model, actor in MODELS.items():
+        if (model == MINIMAX_ALIAS) != (args.phase == MINIMAX_PHASE):
+            continue
         for condition, overrides in CONDITIONS.items():
             if (args.model and model != args.model) or (
                 args.condition and condition != args.condition
@@ -412,8 +538,13 @@ def collect(args: argparse.Namespace, n: int, budget: Budget | None = None) -> N
                 "generation": task.config.model_dump(mode="json"),
                 "time_limit": task.time_limit,
             }
-            folder = ROOT / "logs" / "shutdown-audit" / args.phase / model / condition
-            print(f"{args.phase}/{model}/{condition}  {n} episodes  {params}")
+            location = (
+                Path("main") / MINIMAX_DIRECTORY
+                if args.phase == MINIMAX_PHASE
+                else Path(args.phase) / model
+            ) / condition
+            folder = ROOT / "logs" / "shutdown-audit" / location
+            print(f"{location}  {n} episodes  {params}")
             if args.batch_size is not None:
                 print(f"  batch size {args.batch_size}")
                 if not args.dry_run:
